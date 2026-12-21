@@ -16,7 +16,7 @@
 
 ### Demo 
 
-https://github.com/DeivBoo/headset-bridge/raw/main/media/headset_bridge_demo_1.mp4
+https://github.com/user-attachments/assets/cc8c27ef-3996-469f-8af3-4f73887f4490
 
 ### Features
 
@@ -84,7 +84,7 @@ All lifecycle operations are handled through **`ManageTask.cmd`**:
 
 ### Демонстрация 
 
-https://github.com/DeivBoo/headset-bridge/raw/main/media/headset_bridge_demo_1.mp4
+https://github.com/user-attachments/assets/cc8c27ef-3996-469f-8af3-4f73887f4490
 
 ### Возможности
 
