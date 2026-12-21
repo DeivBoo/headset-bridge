@@ -1,0 +1,29 @@
+# User configuration (auto-generated with local device IDs)
+config.json
+
+# External third-party binaries
+SoundVolumeView.exe
+SoundVolumeView.cfg
+SoundVolumeView.chm
+readme.txt
+headsetcontrol-windows-x86_64.exe
+
+# Windows system & thumbnail files
+Thumbs.db
+ehthumbs.db
+Desktop.ini
+$RECYCLE.BIN/
+
+# Temporary, log, and backup files
+*.log
+*.tmp
+*.bak
+*~
+
+# Editors & IDEs
+.vscode/
+.idea/
+
+# Temp files
+media/WIP/
+
