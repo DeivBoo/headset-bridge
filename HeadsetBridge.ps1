@@ -15,9 +15,10 @@ if (-not $hasMutex) {
 
 # === PATHS ===
 $svvPath    = Join-Path $PSScriptRoot "SoundVolumeView.exe"
+$csPath     = Join-Path $PSScriptRoot "HeadsetBridge.cs"
 $configPath = Join-Path $PSScriptRoot "config.json"
 
-if (-not (Test-Path $svvPath)) {
+if (-not (Test-Path $svvPath) -or -not (Test-Path $csPath)) {
     try { $appMutex.ReleaseMutex() } catch {}
     $appMutex.Dispose()
     exit 1
@@ -37,13 +38,15 @@ $defaultConfig = [ordered]@{
     switchMicButton         = $true
     syncHardwareMute        = $true
     showNotifications       = $true
-    showMicIndicator        = $true
+    showMicIndicator        = "connected"
     indicatorRipple         = $true
-    indicatorAnchor         = "TopRight"
+    indicatorAnchor         = "TopLeft"
     indicatorOffsetX        = 12
     indicatorOffsetY        = 12
-    indicatorSize           = 16
-    indicatorOpacity        = 0.95
+    indicatorSize           = 18
+    indicatorOpacity        = 0.6
+    trayMicIcon             = "connected"
+    trayBatteryIcon         = $true
     lowBatteryWarning       = $true
     lowBatteryThreshold     = 15
     batteryCheckIntervalSec = 300
@@ -61,11 +64,47 @@ function Save-ConfigFile([System.Collections.IDictionary]$cfgData) {
     } catch {}
 }
 
+function Set-ConfigValue([string]$key, $val) {
+    $cfg = [ordered]@{}
+    foreach ($k in $defaultConfig.Keys) { $cfg[$k] = $defaultConfig[$k] }
+    try {
+        if (Test-Path $configPath) {
+            $rawJson = [System.IO.File]::ReadAllText($configPath, [System.Text.Encoding]::UTF8)
+            $loaded = $rawJson | ConvertFrom-Json
+            foreach ($k in $defaultConfig.Keys) {
+                $prop = $loaded.PSObject.Properties[$k]
+                if ($null -ne $prop) { $cfg[$k] = $prop.Value }
+            }
+        }
+    } catch {}
+    $cfg[$key] = $val
+    Save-ConfigFile $cfg
+}
+
 $script:lastConfigWriteUtc = [DateTime]::MinValue
 $script:winFormsLoaded     = $false
 $notify                    = $null
 $hideTrayAt                = [DateTime]::MaxValue
 $indicator                 = $null
+$micTray                   = $null
+$batTray                   = $null
+$script:lastMicTraySig     = ""
+$script:lastBatTraySig     = ""
+$script:knownBatteryPct    = -1
+
+function Parse-TriMode($rawVal, [string]$fallback) {
+    if ($null -eq $rawVal) { return $fallback }
+    $s = ([string]$rawVal).Trim().ToLowerInvariant()
+    switch ($s) {
+        "true"      { return "always" }
+        "always"    { return "always" }
+        "connected" { return "connected" }
+        "false"     { return "never" }
+        "never"     { return "never" }
+        default     { return $fallback }
+    }
+}
+
 function Sync-Config([bool]$isBoot) {
     if (-not (Test-Path $configPath)) {
         if ($isBoot) {
@@ -102,13 +141,15 @@ function Sync-Config([bool]$isBoot) {
     $script:switchMicButton         = [bool]$cfg.switchMicButton
     $script:syncHardwareMute        = [bool]$cfg.syncHardwareMute
     $script:showNotifications       = [bool]$cfg.showNotifications
-    $script:showMicIndicator        = [bool]$cfg.showMicIndicator
+    $script:showMicIndicator        = Parse-TriMode $cfg.showMicIndicator "connected"
     $script:indicatorRipple         = [bool]$cfg.indicatorRipple
     $script:indicatorAnchor         = [string]$cfg.indicatorAnchor
     $script:indicatorOffsetX        = [int]$cfg.indicatorOffsetX
     $script:indicatorOffsetY        = [int]$cfg.indicatorOffsetY
     $script:indicatorSize           = [int]$cfg.indicatorSize
     $script:indicatorOpacity        = [Math]::Max(0.1, [Math]::Min(1.0, [double]$cfg.indicatorOpacity))
+    $script:trayMicIcon             = Parse-TriMode $cfg.trayMicIcon "connected"
+    $script:trayBatteryIcon         = [bool]$cfg.trayBatteryIcon
     $script:lowBatteryWarning       = [bool]$cfg.lowBatteryWarning
     $script:lowBatteryThreshold     = [int]$cfg.lowBatteryThreshold
     $script:batteryCheckIntervalSec = [Math]::Max(30, [int]$cfg.batteryCheckIntervalSec)
@@ -117,13 +158,15 @@ function Sync-Config([bool]$isBoot) {
     $script:headsetMicId            = [string]$cfg.headsetMicId
     $script:defaultMicId            = [string]$cfg.defaultMicId
 
-    if (($script:showNotifications -or $script:showMicIndicator) -and -not $script:winFormsLoaded) {
+    $needNotify = ($script:showNotifications -or $script:lowBatteryWarning)
+    $needUi = ($needNotify -or ($script:showMicIndicator -ne "never") -or ($script:trayMicIcon -ne "never") -or $script:trayBatteryIcon)
+    if ($needUi -and -not $script:winFormsLoaded) {
         Add-Type -AssemblyName System.Windows.Forms
         Add-Type -AssemblyName System.Drawing
         $script:winFormsLoaded = $true
     }
 
-    if ($script:showNotifications) {
+    if ($needNotify) {
         if ($null -eq $script:notify) {
             $script:notify = New-Object System.Windows.Forms.NotifyIcon
             $script:notify.Icon = [System.Drawing.SystemIcons]::Information
@@ -140,8 +183,9 @@ function Sync-Config([bool]$isBoot) {
 }
 
 [void](Sync-Config $true)
+
 function Show-Popup([string]$title, [string]$text) {
-    if (-not $showNotifications -or $null -eq $notify) { return }
+    if ($null -eq $notify -or [string]::IsNullOrWhiteSpace($text)) { return }
     try {
         $notify.BalloonTipTitle = $title
         $notify.BalloonTipText = $text
@@ -213,6 +257,18 @@ function Get-CombinedMicLabel([string[]]$endpointIds) {
     return ($labels -join " & ")
 }
 
+function Get-ActiveMicHardwareTitle([string[]]$endpointIds) {
+    $names = @()
+    foreach ($id in $endpointIds) {
+        $adapter = Get-CaptureDeviceAdapterName $id
+        if (-not [string]::IsNullOrWhiteSpace($adapter) -and $names -notcontains $adapter) {
+            $names += $adapter
+        }
+    }
+    if ($names.Count -eq 0) { return "Microphone" }
+    return ($names -join " & ")
+}
+
 function Get-HeadsetCaptureEndpointId {
     if ([string]::IsNullOrWhiteSpace($headsetMicId)) { return "" }
     $ids = @([HyperXStatus]::GetActiveCaptureDeviceIds())
@@ -232,633 +288,89 @@ function Test-IsHeadsetMicActive {
     $defaultIds = @([HyperXStatus]::GetDefaultCaptureDeviceIds())
     return ($defaultIds -contains $hsId)
 }
-# === NATIVE HID, CORE AUDIO & OVERLAY ===
-$hidCode = @"
-using System;
-using System.Collections.Generic;
-using System.Drawing;
-using System.Drawing.Drawing2D;
-using System.Drawing.Imaging;
-using System.Runtime.InteropServices;
-using System.Threading;
-using System.Windows.Forms;
-using Microsoft.Win32.SafeHandles;
 
-public class MicIndicatorForm : Form {
-    private struct RipplePulse {
-        public long StartTicks;
-        public Color WaveColor;
-    }
-
-    private Color dotColor = Color.FromArgb(0, 0, 0, 0);
-    private bool hasInitialColor = false;
-    private string anchorSetting;
-    private int offX;
-    private int offY;
-    private int dotSize;
-    private int ripplePad;
-    private byte alphaByte;
-    private bool rippleEnabled;
-    private Rectangle lastArea = Rectangle.Empty;
-    private int topMostTick = 0;
-
-    private readonly List<RipplePulse> pulses = new List<RipplePulse>();
-    private System.Windows.Forms.Timer animTimer;
-    private const double PulseDurationMs = 750.0;
-
-    [StructLayout(LayoutKind.Sequential)]
-    private struct POINT { public int X; public int Y; }
-
-    [StructLayout(LayoutKind.Sequential)]
-    private struct SIZE { public int cx; public int cy; }
-
-    [StructLayout(LayoutKind.Sequential, Pack = 1)]
-    private struct BLENDFUNCTION {
-        public byte BlendOp;
-        public byte BlendFlags;
-        public byte SourceConstantAlpha;
-        public byte AlphaFormat;
-    }
-
-    [DllImport("user32.dll", SetLastError = true)]
-    private static extern bool SetWindowPos(IntPtr hWnd, IntPtr hWndInsertAfter, int X, int Y, int cx, int cy, uint uFlags);
-
-    [DllImport("user32.dll", SetLastError = true)]
-    private static extern bool UpdateLayeredWindow(IntPtr hwnd, IntPtr hdcDst, ref POINT pptDst, ref SIZE psize, IntPtr hdcSrc, ref POINT pprSrc, int crKey, ref BLENDFUNCTION pblend, int dwFlags);
-
-    [DllImport("user32.dll", SetLastError = true)]
-    private static extern IntPtr GetDC(IntPtr hWnd);
-
-    [DllImport("user32.dll", SetLastError = true)]
-    private static extern int ReleaseDC(IntPtr hWnd, IntPtr hDC);
-
-    [DllImport("gdi32.dll", SetLastError = true)]
-    private static extern IntPtr CreateCompatibleDC(IntPtr hDC);
-
-    [DllImport("gdi32.dll", SetLastError = true)]
-    private static extern bool DeleteDC(IntPtr hdc);
-
-    [DllImport("gdi32.dll", SetLastError = true)]
-    private static extern IntPtr SelectObject(IntPtr hDC, IntPtr hObject);
-
-    [DllImport("gdi32.dll", SetLastError = true)]
-    private static extern bool DeleteObject(IntPtr hObject);
-
-    public MicIndicatorForm(string anchor, int offsetX, int offsetY, int size, double opacity, bool enableRipple) {
-        this.dotSize = Math.Max(8, size);
-        this.rippleEnabled = enableRipple;
-        this.ripplePad = enableRipple ? Math.Max(36, this.dotSize * 2) : 0;
-        this.anchorSetting = anchor ?? "TopRight";
-        this.offX = Math.Max(0, offsetX);
-        this.offY = Math.Max(0, offsetY);
-        double clamped = Math.Max(0.1, Math.Min(1.0, opacity));
-        this.alphaByte = (byte)Math.Round(clamped * 255.0);
-
-        this.AutoScaleMode = AutoScaleMode.None;
-        this.FormBorderStyle = FormBorderStyle.None;
-        this.ShowInTaskbar = false;
-        this.TopMost = true;
-        this.StartPosition = FormStartPosition.Manual;
-        int canvasSize = this.dotSize + this.ripplePad * 2;
-        this.Size = new Size(canvasSize, canvasSize);
-
-        this.animTimer = new System.Windows.Forms.Timer();
-        this.animTimer.Interval = 20;
-        this.animTimer.Tick += OnAnimTick;
-
-        UpdatePosition();
-    }
-    public void UpdatePosition() {
-        Rectangle area = Screen.PrimaryScreen.WorkingArea;
-        if (area == lastArea) return;
-        lastArea = area;
-
-        string c = anchorSetting.Trim().ToLowerInvariant();
-        int rawDotX;
-        if (c.Contains("left")) rawDotX = area.Left + offX;
-        else if (c.Contains("right")) rawDotX = area.Right - dotSize - offX;
-        else rawDotX = area.Left + (area.Width - dotSize) / 2 + offX;
-
-        int rawDotY;
-        if (c.Contains("top")) rawDotY = area.Top + offY;
-        else if (c.Contains("bottom")) rawDotY = area.Bottom - dotSize - offY;
-        else rawDotY = area.Top + (area.Height - dotSize) / 2 + offY;
-
-        int dotX = Math.Max(area.Left, Math.Min(area.Right - dotSize, rawDotX));
-        int dotY = Math.Max(area.Top, Math.Min(area.Bottom - dotSize, rawDotY));
-        this.Location = new Point(dotX - ripplePad, dotY - ripplePad);
-    }
-
-    public bool IsAnimating {
-        get { return pulses.Count > 0; }
-    }
-
-    protected override CreateParams CreateParams {
-        get {
-            CreateParams cp = base.CreateParams;
-            cp.ExStyle |= 0x080800A8;
-            return cp;
-        }
-    }
-
-    protected override bool ShowWithoutActivation {
-        get { return true; }
-    }
-
-    private void OnAnimTick(object sender, EventArgs e) {
-        if (this.IsDisposed || this.Disposing) {
-            animTimer.Stop();
-            return;
-        }
-        long nowTicks = DateTime.UtcNow.Ticks;
-        for (int i = pulses.Count - 1; i >= 0; i--) {
-            double elapsedMs = (nowTicks - pulses[i].StartTicks) / 10000.0;
-            if (elapsedMs >= PulseDurationMs) {
-                pulses.RemoveAt(i);
-            }
-        }
-        RenderAlphaBitmap();
-        if (pulses.Count == 0) {
-            animTimer.Stop();
-        }
-    }
-
-    private void RenderAlphaBitmap() {
-        if (this.IsDisposed || this.Disposing) return;
-        IntPtr hwnd = this.Handle;
-        int w = this.Width;
-        int h = this.Height;
-
-        using (Bitmap bmp = new Bitmap(w, h, PixelFormat.Format32bppArgb)) {
-            using (Graphics g = Graphics.FromImage(bmp)) {
-                g.Clear(Color.Transparent);
-                g.SmoothingMode = SmoothingMode.AntiAlias;
-                g.PixelOffsetMode = PixelOffsetMode.HighQuality;
-
-                if (pulses.Count > 0 && ripplePad > 0) {
-                    long nowTicks = DateTime.UtcNow.Ticks;
-                    float cx = w * 0.5f;
-                    float cy = h * 0.5f;
-                    float minR = Math.Max(3f, dotSize * 0.5f);
-                    float maxR = (w * 0.5f) - 2f;
-
-                    for (int pIdx = 0; pIdx < pulses.Count; pIdx++) {
-                        double t = (nowTicks - pulses[pIdx].StartTicks) / 10000.0 / PulseDurationMs;
-                        if (t < 0.0 || t >= 1.0) continue;
-
-                        for (int ring = 0; ring < 3; ring++) {
-                            double rt = (t - ring * 0.14) / 0.72;
-                            if (rt <= 0.0 || rt >= 1.0) continue;
-                            double ease = 1.0 - Math.Pow(1.0 - rt, 2.2);
-                            float r = (float)(minR + (maxR - minR) * ease);
-                            double weight = (ring == 1) ? 1.0 : 0.45;
-                            int a = (int)Math.Round(210.0 * weight * Math.Pow(1.0 - rt, 1.4));
-                            if (a <= 2) continue;
-
-                            float penW = (ring == 1) ? 2.2f : 3.6f;
-                            using (Pen wp = new Pen(Color.FromArgb(a, pulses[pIdx].WaveColor), penW)) {
-                                g.DrawEllipse(wp, cx - r, cy - r, r * 2f, r * 2f);
-                            }
-                        }
-                    }
-                }
-                float pad = ripplePad + 1.5f;
-                float d = Math.Max(4f, dotSize - 3f);
-                using (SolidBrush b = new SolidBrush(dotColor)) {
-                    g.FillEllipse(b, pad, pad, d, d);
-                }
-                using (Pen p = new Pen(Color.FromArgb(140, 20, 20, 20), 1.2f)) {
-                    g.DrawEllipse(p, pad, pad, d, d);
-                }
-            }
-
-            IntPtr screenDc = GetDC(IntPtr.Zero);
-            IntPtr memDc = CreateCompatibleDC(screenDc);
-            IntPtr hBitmap = IntPtr.Zero;
-            IntPtr oldBitmap = IntPtr.Zero;
-
-            try {
-                hBitmap = bmp.GetHbitmap(Color.FromArgb(0));
-                oldBitmap = SelectObject(memDc, hBitmap);
-
-                SIZE size = new SIZE { cx = w, cy = h };
-                POINT pointSource = new POINT { X = 0, Y = 0 };
-                POINT topPos = new POINT { X = this.Left, Y = this.Top };
-                BLENDFUNCTION blend = new BLENDFUNCTION {
-                    BlendOp = 0,
-                    BlendFlags = 0,
-                    SourceConstantAlpha = this.alphaByte,
-                    AlphaFormat = 1
-                };
-
-                UpdateLayeredWindow(hwnd, screenDc, ref topPos, ref size, memDc, ref pointSource, 0, ref blend, 2);
-            } finally {
-                if (oldBitmap != IntPtr.Zero) SelectObject(memDc, oldBitmap);
-                if (hBitmap != IntPtr.Zero) DeleteObject(hBitmap);
-                DeleteDC(memDc);
-                ReleaseDC(IntPtr.Zero, screenDc);
-            }
-        }
-    }
-
-    public void SetMuteVisual(int state) {
-        if (this.IsDisposed || this.Disposing) return;
-        bool needRedraw = false;
-        bool needTopMost = false;
-
-        if (!this.Visible) {
-            this.Show();
-            needRedraw = true;
-            needTopMost = true;
-        }
-
-        Point prevLoc = this.Location;
-        UpdatePosition();
-        if (this.Location != prevLoc) needRedraw = true;
-
-        Color next = (state == 1) ? Color.FromArgb(231, 76, 60) : ((state == 0) ? Color.FromArgb(46, 204, 113) : Color.Gray);
-        if (next != dotColor) {
-            if (hasInitialColor && rippleEnabled && state != -1) {
-                if (pulses.Count >= 4) pulses.RemoveAt(0);
-                pulses.Add(new RipplePulse { StartTicks = DateTime.UtcNow.Ticks, WaveColor = next });
-                if (!animTimer.Enabled) animTimer.Start();
-            }
-            dotColor = next;
-            hasInitialColor = true;
-            needRedraw = true;
-            needTopMost = true;
-        }
-
-        if (needRedraw) {
-            RenderAlphaBitmap();
-        }
-
-        topMostTick++;
-        if (needTopMost || topMostTick >= 5) {
-            topMostTick = 0;
-            if (this.IsHandleCreated) {
-                SetWindowPos(this.Handle, new IntPtr(-1), 0, 0, 0, 0, 0x0013);
-            }
-        }
-    }
-
-    protected override void Dispose(bool disposing) {
-        if (disposing && animTimer != null) {
-            animTimer.Stop();
-            animTimer.Dispose();
-            animTimer = null;
-        }
-        base.Dispose(disposing);
-    }
+function Set-TrayTooltip([System.Windows.Forms.NotifyIcon]$ni, [string]$text) {
+    if ($null -eq $ni) { return }
+    if ($text.Length -gt 63) { $text = $text.Substring(0, 60) + "..." }
+    $ni.Text = $text
 }
-public class HyperXStatus {
-    [StructLayout(LayoutKind.Sequential)]
-    public struct OVERLAPPED {
-        public IntPtr Internal; public IntPtr InternalHigh;
-        public int Offset; public int OffsetHigh; public IntPtr hEvent;
-    }
 
-    [DllImport("kernel32.dll", SetLastError = true, CharSet = CharSet.Auto)]
-    public static extern SafeFileHandle CreateFile(string lpFileName, uint dwDesiredAccess, uint dwShareMode, IntPtr lpSecurityAttributes, uint dwCreationDisposition, uint dwFlagsAndAttributes, IntPtr hTemplateFile);
-
-    [DllImport("kernel32.dll", SetLastError = true)]
-    public static extern bool WriteFile(SafeFileHandle hFile, IntPtr lpBuffer, uint nNumberOfBytesToWrite, out uint lpNumberOfBytesWritten, IntPtr lpOverlapped);
-
-    [DllImport("kernel32.dll", SetLastError = true)]
-    public static extern bool ReadFile(SafeFileHandle hFile, IntPtr lpBuffer, uint nNumberOfBytesToRead, out uint lpNumberOfBytesRead, IntPtr lpOverlapped);
-
-    [DllImport("kernel32.dll", SetLastError = true)]
-    public static extern bool GetOverlappedResult(SafeFileHandle hFile, IntPtr lpOverlapped, out uint lpNumberOfBytesTransferred, bool bWait);
-
-    [DllImport("kernel32.dll", SetLastError = true)]
-    public static extern bool CancelIoEx(SafeFileHandle hFile, IntPtr lpOverlapped);
-
-    [DllImport("kernel32.dll", SetLastError = true)]
-    public static extern IntPtr CreateEvent(IntPtr lpEventAttributes, bool bManualReset, bool bInitialState, string lpName);
-
-    [DllImport("kernel32.dll", SetLastError = true)]
-    public static extern bool ResetEvent(IntPtr hEvent);
-
-    [DllImport("kernel32.dll", SetLastError = true)]
-    public static extern uint WaitForSingleObject(IntPtr hHandle, uint dwMilliseconds);
-
-    [DllImport("kernel32.dll", SetLastError = true)]
-    public static extern bool CloseHandle(IntPtr hObject);
-
-    static bool SendQuery(SafeFileHandle h, byte op, byte[] inBuf) {
-        byte[] outBuf = new byte[64];
-        outBuf[0] = 0x0C; outBuf[1] = 0x02; outBuf[2] = 0x03;
-        outBuf[3] = 0x01; outBuf[4] = 0x00; outBuf[5] = op;
-
-        GCHandle gOut = new GCHandle();
-        GCHandle gIn = new GCHandle();
-        IntPtr pOvW = IntPtr.Zero;
-        IntPtr pOvR = IntPtr.Zero;
-        IntPtr evW = IntPtr.Zero;
-        IntPtr evR = IntPtr.Zero;
-
-        try {
-            gOut = GCHandle.Alloc(outBuf, GCHandleType.Pinned);
-            gIn = GCHandle.Alloc(inBuf, GCHandleType.Pinned);
-            pOvW = Marshal.AllocHGlobal(Marshal.SizeOf(typeof(OVERLAPPED)));
-            pOvR = Marshal.AllocHGlobal(Marshal.SizeOf(typeof(OVERLAPPED)));
-            evW = CreateEvent(IntPtr.Zero, true, false, null);
-            evR = CreateEvent(IntPtr.Zero, true, false, null);
-            if (evW == IntPtr.Zero || evR == IntPtr.Zero) return false;
-
-            OVERLAPPED ovW = new OVERLAPPED { hEvent = evW };
-            Marshal.StructureToPtr(ovW, pOvW, false);
-            uint written;
-            bool wOk = WriteFile(h, gOut.AddrOfPinnedObject(), 64, out written, pOvW);
-            int wErr = Marshal.GetLastWin32Error();
-            if (!wOk && wErr == 997) {
-                if (WaitForSingleObject(evW, 200) == 0) wOk = GetOverlappedResult(h, pOvW, out written, false);
-                else { CancelIoEx(h, pOvW); GetOverlappedResult(h, pOvW, out written, true); }
-            }
-            if (!wOk) return false;
-
-            for (int attempt = 0; attempt < 3; attempt++) {
-                ResetEvent(evR);
-                Array.Clear(inBuf, 0, inBuf.Length);
-                OVERLAPPED ovR = new OVERLAPPED { hEvent = evR };
-                Marshal.StructureToPtr(ovR, pOvR, false);
-                uint read;
-                bool rOk = ReadFile(h, gIn.AddrOfPinnedObject(), 64, out read, pOvR);
-                int rErr = Marshal.GetLastWin32Error();
-
-                if (!rOk) {
-                    if (rErr == 997) {
-                        uint waitMs = (attempt == 0) ? 280u : 50u;
-                        if (WaitForSingleObject(evR, waitMs) == 0) {
-                            rOk = GetOverlappedResult(h, pOvR, out read, false);
-                        } else {
-                            CancelIoEx(h, pOvR);
-                            GetOverlappedResult(h, pOvR, out read, true);
-                            return false;
-                        }
-                    }
-                    if (!rOk) return false;
-                }
-
-                if (inBuf[0] == 0x0C && inBuf[1] == 0x02 && inBuf[5] == op) {
-                    return true;
-                }
-            }
-            return false;
-        } finally {
-            if (evW != IntPtr.Zero) CloseHandle(evW);
-            if (evR != IntPtr.Zero) CloseHandle(evR);
-            if (pOvW != IntPtr.Zero) Marshal.FreeHGlobal(pOvW);
-            if (pOvR != IntPtr.Zero) Marshal.FreeHGlobal(pOvR);
-            if (gOut.IsAllocated) gOut.Free();
-            if (gIn.IsAllocated) gIn.Free();
-        }
-    }
-
-    // Returns: [0] = state (-3..2), [1] = battery % (0..100 or -1 if not queried/unavailable)
-    public static int[] PollDongle(string path, bool checkMute, bool checkBattery) {
-        int[] res = new int[] { -3, -1 };
-        if (string.IsNullOrEmpty(path)) return res;
-
-        using (SafeFileHandle h = CreateFile(path, 0xC0000000, 3, IntPtr.Zero, 3, 0x40000000, IntPtr.Zero)) {
-            if (h.IsInvalid) return res;
-
-            byte[] inBuf = new byte[64];
-            if (!SendQuery(h, 0x02, inBuf)) { res[0] = -1; return res; }
-            if (inBuf[6] == 0x00) { res[0] = 0; return res; }
-
-            if (checkMute) {
-                Thread.Sleep(15);
-                if (!SendQuery(h, 0x04, inBuf)) { res[0] = -2; return res; }
-                if (inBuf[6] == 0x01) res[0] = 2;
-                else if (inBuf[6] == 0x00) res[0] = 1;
-                else { res[0] = -2; return res; }
-            } else {
-                res[0] = 1;
-            }
-
-            if (checkBattery) {
-                Thread.Sleep(15);
-                if (SendQuery(h, 0x06, inBuf)) {
-                    int pct = inBuf[6];
-                    if (pct >= 0 && pct <= 100) res[1] = pct;
-                }
-            }
-            return res;
-        }
-    }
-    [ComImport, Guid("BCDE0395-E52F-467C-8E3D-C4579291692E")]
-    class MMDeviceEnumerator {}
-
-    [Guid("A95664D2-9614-4F35-A746-DE8DB63617E6"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
-    interface IMMDeviceEnumerator {
-        [PreserveSig]
-        int EnumAudioEndpoints(int dataFlow, int dwStateMask, out IMMDeviceCollection ppDevices);
-        [PreserveSig]
-        int GetDefaultAudioEndpoint(int dataFlow, int role, out IMMDevice ppDevice);
-        [PreserveSig]
-        int GetDevice([MarshalAs(UnmanagedType.LPWStr)] string pwstrId, out IMMDevice ppDevice);
-    }
-
-    [Guid("0BD7A1BE-7A1A-44DB-8397-CC5392387B5E"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
-    interface IMMDeviceCollection {
-        [PreserveSig]
-        int GetCount(out uint pcDevices);
-        [PreserveSig]
-        int Item(uint nDevice, out IMMDevice ppDevice);
-    }
-
-    [Guid("D666063F-1587-4E43-81F1-B948E807363F"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
-    interface IMMDevice {
-        [PreserveSig]
-        int Activate(ref Guid iid, int dwClsCtx, IntPtr pActivationParams, [MarshalAs(UnmanagedType.IUnknown)] out object ppInterface);
-        int NotImpl1();
-        [PreserveSig]
-        int GetId([MarshalAs(UnmanagedType.LPWStr)] out string ppstrId);
-    }
-
-    [Guid("5CDF2C82-841E-4546-9722-0CF74078229A"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
-    interface IAudioEndpointVolume {
-        int NotImpl0(); int NotImpl1(); int NotImpl2(); int NotImpl3();
-        int NotImpl4(); int NotImpl5(); int NotImpl6(); int NotImpl7();
-        int NotImpl8(); int NotImpl9(); int NotImpl10();
-        [PreserveSig]
-        int SetMute([MarshalAs(UnmanagedType.Bool)] bool bMute, ref Guid pguidEventContext);
-        [PreserveSig]
-        int GetMute([MarshalAs(UnmanagedType.Bool)] out bool pbMute);
-    }
-
-    private static void SafeRelease(object obj) {
-        if (obj != null) {
-            try { Marshal.ReleaseComObject(obj); } catch {}
-        }
-    }
-
-    private static IMMDeviceEnumerator cachedEnumerator = null;
-    private static IMMDeviceEnumerator GetEnumerator(bool forceReset) {
-        if (forceReset && cachedEnumerator != null) {
-            SafeRelease(cachedEnumerator);
-            cachedEnumerator = null;
-        }
-        if (cachedEnumerator == null) {
-            cachedEnumerator = (IMMDeviceEnumerator)(new MMDeviceEnumerator());
-        }
-        return cachedEnumerator;
-    }
-
-    public static void Cleanup() {
-        SafeRelease(cachedEnumerator);
-        cachedEnumerator = null;
-    }
-
-    static string GetEndpointByRole(IMMDeviceEnumerator enumerator, int role, out int hr) {
-        IMMDevice device = null;
-        hr = 0;
-        try {
-            hr = enumerator.GetDefaultAudioEndpoint(1, role, out device);
-            if (hr == 0 && device != null) {
-                string id;
-                hr = device.GetId(out id);
-                if (hr == 0) return id;
-            }
-        } catch { hr = -1; }
-        finally {
-            SafeRelease(device);
-        }
-        return "";
-    }
-
-    public static string[] GetActiveCaptureDeviceIds() {
-        for (int pass = 0; pass < 2; pass++) {
-            IMMDeviceCollection col = null;
-            try {
-                IMMDeviceEnumerator enumerator = GetEnumerator(pass == 1);
-                int hr = enumerator.EnumAudioEndpoints(1, 1, out col);
-                if ((hr == unchecked((int)0x800706BA) || hr == unchecked((int)0x80010108)) && pass == 0) continue;
-                if (hr == 0 && col != null) {
-                    uint count;
-                    if (col.GetCount(out count) == 0) {
-                        var list = new System.Collections.Generic.List<string>();
-                        for (uint i = 0; i < count; i++) {
-                            IMMDevice dev = null;
-                            try {
-                                if (col.Item(i, out dev) == 0 && dev != null) {
-                                    string id;
-                                    if (dev.GetId(out id) == 0 && !string.IsNullOrEmpty(id)) list.Add(id);
-                                }
-                            } finally { SafeRelease(dev); }
-                        }
-                        return list.ToArray();
-                    }
-                }
-                break;
-            } catch {
-                GetEnumerator(true);
-            } finally {
-                SafeRelease(col);
-            }
-        }
-        return new string[0];
-    }
-
-    public static string[] GetDefaultCaptureDeviceIds() {
-        for (int pass = 0; pass < 2; pass++) {
-            try {
-                IMMDeviceEnumerator enumerator = GetEnumerator(pass == 1);
-                int hr1, hr2;
-                string consoleId = GetEndpointByRole(enumerator, 0, out hr1);
-                string commId = GetEndpointByRole(enumerator, 2, out hr2);
-                if ((hr1 == unchecked((int)0x800706BA) || hr1 == unchecked((int)0x80010108)) && pass == 0) continue;
-
-                bool hasConsole = !string.IsNullOrEmpty(consoleId);
-                bool hasComm = !string.IsNullOrEmpty(commId);
-
-                if (hasConsole && hasComm && commId != consoleId) {
-                    return new string[] { consoleId, commId };
-                }
-                if (hasConsole) return new string[] { consoleId };
-                if (hasComm) return new string[] { commId };
-                break;
-            } catch {
-                GetEnumerator(true);
-            }
-        }
-        return new string[0];
-    }
-
-    public static void SetEndpointMute(string endpointId, bool mute) {
-        if (string.IsNullOrEmpty(endpointId)) return;
-        for (int pass = 0; pass < 2; pass++) {
-            IMMDevice device = null;
-            object epvObj = null;
-            try {
-                IMMDeviceEnumerator enumerator = GetEnumerator(pass == 1);
-                int hr = enumerator.GetDevice(endpointId, out device);
-                if ((hr == unchecked((int)0x800706BA) || hr == unchecked((int)0x80010108)) && pass == 0) continue;
-                if (hr == 0 && device != null) {
-                    Guid iid = new Guid("5CDF2C82-841E-4546-9722-0CF74078229A");
-                    if (device.Activate(ref iid, 23, IntPtr.Zero, out epvObj) == 0 && epvObj != null) {
-                        IAudioEndpointVolume epv = (IAudioEndpointVolume)epvObj;
-                        Guid ctx = Guid.Empty;
-                        epv.SetMute(mute, ref ctx);
-                    }
-                }
-                break;
-            } catch {
-                GetEnumerator(true);
-            }
-            finally {
-                SafeRelease(epvObj);
-                SafeRelease(device);
-            }
-        }
-    }
-
-    static int ReadMuteForRole(IMMDeviceEnumerator enumerator, int role, out int hr) {
-        IMMDevice device = null;
-        object epvObj = null;
-        hr = 0;
-        try {
-            hr = enumerator.GetDefaultAudioEndpoint(1, role, out device);
-            if (hr == 0 && device != null) {
-                Guid iid = new Guid("5CDF2C82-841E-4546-9722-0CF74078229A");
-                hr = device.Activate(ref iid, 23, IntPtr.Zero, out epvObj);
-                if (hr == 0 && epvObj != null) {
-                    IAudioEndpointVolume epv = (IAudioEndpointVolume)epvObj;
-                    bool muted;
-                    hr = epv.GetMute(out muted);
-                    if (hr == 0) return muted ? 1 : 0;
-                }
-            }
-        } catch { hr = -1; }
-        finally {
-            SafeRelease(epvObj);
-            SafeRelease(device);
-        }
-        return -1;
-    }
-
-    public static int GetActualMicMuteState() {
-        for (int pass = 0; pass < 2; pass++) {
-            try {
-                IMMDeviceEnumerator enumerator = GetEnumerator(pass == 1);
-                int hr1, hr2;
-                int res = ReadMuteForRole(enumerator, 0, out hr1);
-                if (res != -1) return res;
-                res = ReadMuteForRole(enumerator, 2, out hr2);
-                if (res != -1) return res;
-                if ((hr1 == unchecked((int)0x800706BA) || hr1 == unchecked((int)0x80010108)) && pass == 0) continue;
-                break;
-            } catch {
-                GetEnumerator(true);
-            }
-        }
-        return -1;
-    }
+function Dispose-TrayIcon([System.Windows.Forms.NotifyIcon]$ni) {
+    if ($null -eq $ni) { return }
+    try {
+        $ni.Visible = $false
+        if ($null -ne $ni.ContextMenuStrip) { $ni.ContextMenuStrip.Dispose() }
+        if ($null -ne $ni.Icon) { $ni.Icon.Dispose() }
+        $ni.Dispose()
+    } catch {}
 }
-"@
+
+function New-TrayContextMenu([string]$targetType) {
+    $menu = New-Object System.Windows.Forms.ContextMenuStrip
+    $menu.ShowImageMargin = $false
+    $itemSettings = $menu.Items.Add("Settings")
+    $itemManage   = $menu.Items.Add("ManageTask")
+    [void]$menu.Items.Add("-")
+    $itemHide     = $menu.Items.Add("Hide")
+
+    $scriptRootCopy = $PSScriptRoot
+    $itemSettings.Add_Click({
+        $cmd = Join-Path $scriptRootCopy "SetupConfig.cmd"
+        if (Test-Path $cmd) { Start-Process -FilePath "cmd.exe" -ArgumentList "/c `"$cmd`"" -WorkingDirectory $scriptRootCopy }
+    }.GetNewClosure())
+
+    $itemManage.Add_Click({
+        $cmd = Join-Path $scriptRootCopy "ManageTask.cmd"
+        if (Test-Path $cmd) { Start-Process -FilePath "cmd.exe" -ArgumentList "/c `"$cmd`"" -WorkingDirectory $scriptRootCopy }
+    }.GetNewClosure())
+
+    $itemHide.Add_Click({
+        if ($targetType -eq "mic") {
+            $script:trayMicIcon = "never"
+            Set-ConfigValue "trayMicIcon" "never"
+            if ($null -ne $script:micTray) {
+                Dispose-TrayIcon $script:micTray
+                $script:micTray = $null
+                $script:lastMicTraySig = ""
+            }
+        } elseif ($targetType -eq "battery") {
+            $script:trayBatteryIcon = $false
+            Set-ConfigValue "trayBatteryIcon" $false
+            if ($null -ne $script:batTray) {
+                Dispose-TrayIcon $script:batTray
+                $script:batTray = $null
+                $script:lastBatTraySig = ""
+            }
+        }
+    }.GetNewClosure())
+
+    return $menu
+}
+
+function Test-ShouldShowIndicator {
+    if ($script:showMicIndicator -eq "always") { return $true }
+    if ($script:showMicIndicator -eq "connected") { return ($script:lastConnected -eq $true) }
+    return $false
+}
+
+function Test-ShouldShowMicTray {
+    if ($script:trayMicIcon -eq "always") { return $true }
+    if ($script:trayMicIcon -eq "connected") { return ($script:lastConnected -eq $true) }
+    return $false
+}
+
+function Test-ShouldShowBatteryTray {
+    return ($script:trayBatteryIcon -and ($script:lastConnected -eq $true))
+}
+
+function Test-AnyTrayMenuOpen {
+    if ($null -ne $script:micTray -and $null -ne $script:micTray.ContextMenuStrip -and $script:micTray.ContextMenuStrip.Visible) { return $true }
+    if ($null -ne $script:batTray -and $null -ne $script:batTray.ContextMenuStrip -and $script:batTray.ContextMenuStrip.Visible) { return $true }
+    return $false
+}
+
 function Update-IndicatorInstance([bool]$forceRecreate) {
-    if ($script:showMicIndicator) {
+    if (Test-ShouldShowIndicator) {
         if ($forceRecreate -and $null -ne $script:indicator) {
             if (-not $script:indicator.IsDisposed) { $script:indicator.Close(); $script:indicator.Dispose() }
             $script:indicator = $null
@@ -871,6 +383,53 @@ function Update-IndicatorInstance([bool]$forceRecreate) {
     } elseif ($null -ne $script:indicator) {
         if (-not $script:indicator.IsDisposed) { $script:indicator.Close(); $script:indicator.Dispose() }
         $script:indicator = $null
+    }
+}
+
+function Update-TrayIcons {
+    if (Test-ShouldShowMicTray) {
+        if ($null -eq $script:micTray) {
+            $script:micTray = New-Object System.Windows.Forms.NotifyIcon
+            $script:micTray.ContextMenuStrip = New-TrayContextMenu "mic"
+            $script:lastMicTraySig = ""
+        }
+        $mState = [HyperXStatus]::GetActualMicMuteState()
+        $defIds = @([HyperXStatus]::GetDefaultCaptureDeviceIds())
+        $hwTitle = Get-ActiveMicHardwareTitle $defIds
+        $statusWord = if ($mState -eq 1) { "Muted" } elseif ($mState -eq 0) { "Active" } else { "Unknown" }
+        $tip = "${hwTitle}: $statusWord"
+        $sig = "$mState|$tip"
+        if ($sig -ne $script:lastMicTraySig) {
+            [TrayIconFactory]::UpdateMicIcon($script:micTray, $mState)
+            Set-TrayTooltip $script:micTray $tip
+            $script:lastMicTraySig = $sig
+        }
+        if (-not $script:micTray.Visible) { $script:micTray.Visible = $true }
+    } elseif ($null -ne $script:micTray) {
+        Dispose-TrayIcon $script:micTray
+        $script:micTray = $null
+        $script:lastMicTraySig = ""
+    }
+
+    if (Test-ShouldShowBatteryTray) {
+        if ($null -eq $script:batTray) {
+            $script:batTray = New-Object System.Windows.Forms.NotifyIcon
+            $script:batTray.ContextMenuStrip = New-TrayContextMenu "battery"
+            $script:lastBatTraySig = ""
+        }
+        $pct = $script:knownBatteryPct
+        $tip = if ($pct -ge 0) { "HyperX Cloud III S Wireless`n$pct% Battery" } else { "HyperX Cloud III S Wireless`nChecking battery..." }
+        $sig = "$pct|$($script:lowBatteryThreshold)"
+        if ($sig -ne $script:lastBatTraySig) {
+            [TrayIconFactory]::UpdateBatteryIcon($script:batTray, $pct, $script:lowBatteryThreshold)
+            Set-TrayTooltip $script:batTray $tip
+            $script:lastBatTraySig = $sig
+        }
+        if (-not $script:batTray.Visible) { $script:batTray.Visible = $true }
+    } elseif ($null -ne $script:batTray) {
+        Dispose-TrayIcon $script:batTray
+        $script:batTray = $null
+        $script:lastBatTraySig = ""
     }
 }
 
@@ -892,11 +451,17 @@ $nextBatteryCheckTime = [DateTime]::MinValue
 $lastLowBatAlertTime  = [DateTime]::MinValue
 
 try {
+    if (-not $script:winFormsLoaded) {
+        Add-Type -AssemblyName System.Windows.Forms
+        Add-Type -AssemblyName System.Drawing
+        $script:winFormsLoaded = $true
+    }
     if (-not ([System.Management.Automation.PSTypeName]'HyperXStatus').Type) {
-        Add-Type -TypeDefinition $hidCode -ReferencedAssemblies System.Windows.Forms, System.Drawing
+        Add-Type -Path $csPath -ReferencedAssemblies System.Windows.Forms, System.Drawing
     }
     [HyperXStatus]::Cleanup()
     Update-IndicatorInstance $false
+    Update-TrayIcons
 
     while ($true) {
         try {
@@ -906,9 +471,14 @@ try {
 
             if (Sync-Config $false) {
                 Update-IndicatorInstance $true
-                if ($lowBatteryWarning) { $nextBatteryCheckTime = $now.AddSeconds(2) }
+                Update-TrayIcons
+                if ($lowBatteryWarning -or $trayBatteryIcon) {
+                    $nextBatteryCheckTime = $now.AddSeconds(2)
+                } else {
+                    $nextBatteryCheckTime = [DateTime]::MaxValue
+                    $lastLowBatAlertTime  = [DateTime]::MinValue
+                }
 
-                # Apply changed device IDs immediately for current connection state
                 if ($lastConnected -eq $true) {
                     if ($connectOutputSwitch -and $headsetOutId -ne $prevHsOut) { Set-DefaultAudioDevice $headsetOutId }
                     if ($connectMicSwitch -and $headsetMicId -ne $prevHsMic) { Set-DefaultAudioDevice $headsetMicId }
@@ -937,8 +507,9 @@ try {
                 }
             }
 
+            $needBattery = ($lowBatteryWarning -or $trayBatteryIcon)
             $checkMute = ($switchMicButton -or $syncHardwareMute)
-            $doBatCheck = ($lowBatteryWarning -and $lastConnected -eq $true -and $now -ge $nextBatteryCheckTime)
+            $doBatCheck = ($needBattery -and $lastConnected -eq $true -and $now -ge $nextBatteryCheckTime)
             $poll = [HyperXStatus]::PollDongle($donglePath, $checkMute, $doBatCheck)
             $state = $poll[0]
             $batLevel = $poll[1]
@@ -976,7 +547,6 @@ try {
                     $pendingHsResync = $false
                 }
             } elseif ($state -eq -2) {
-                # Transient mic query timeout: keep current states
             } else {
                 $cleanOffStreak = 0
                 $usbLostStreak = 0
@@ -986,7 +556,6 @@ try {
                 if ($isEchoFromUsb) {
                     $prevHwMuteState = $state
                 } else {
-                    # Check if headset missed a fast double-click from Windows UI
                     if ($pendingHsResync -and $null -ne $lastAppliedMuteState -and (($state -eq 2) -ne $lastAppliedMuteState)) {
                         $hsCapId = Get-HeadsetCaptureEndpointId
                         if (-not [string]::IsNullOrEmpty($hsCapId)) {
@@ -1018,16 +587,17 @@ try {
             $isInitialBoot = ($null -eq $lastConnected)
             $msgs = @()
 
-            # 1. Connection state & Playback Output switching
             $connectionChanged = ($null -ne $targetConnected -and $targetConnected -ne $lastConnected)
             if ($connectionChanged) {
                 $lastConnected = $targetConnected
+                Update-IndicatorInstance $false
                 $lastMuteToggleTime = [DateTime]::MinValue
                 if ($targetConnected) {
                     Start-Sleep -Milliseconds 250
-                    $nextBatteryCheckTime = (Get-Date).AddSeconds(5)
+                    $nextBatteryCheckTime = if ($lowBatteryWarning -or $trayBatteryIcon) { (Get-Date).AddSeconds(5) } else { [DateTime]::MaxValue }
                 } else {
                     $lastLowBatAlertTime = [DateTime]::MinValue
+                    $script:knownBatteryPct = -1
                 }
                 if (-not $isInitialBoot -or $targetConnected) {
                     $msgs += if ($targetConnected) { "Headset connected" } else { "Headset disconnected" }
@@ -1040,7 +610,6 @@ try {
                 }
             }
 
-            # 2. Microphone switching (Connect, Disconnect, or independent Double-Press)
             $micAction = $null
             if ($connectionChanged) {
                 if ($targetConnected -and $connectMicSwitch) {
@@ -1070,7 +639,6 @@ try {
                 }
             }
 
-            # 3. Two-Way Sync: Hardware Mute <-> Windows Core Audio (including UI clicks)
             if ($syncHardwareMute) {
                 if ($targetConnected -eq $true) {
                     $currentIds = @([HyperXStatus]::GetDefaultCaptureDeviceIds())
@@ -1099,7 +667,6 @@ try {
                                 [HyperXStatus]::SetEndpointMute($cid, [bool]$desiredWindowsMute)
                             }
 
-                            # Propagate Mute to Headset endpoint so headset hardware mirrors Windows UI state
                             $hsCapId = Get-HeadsetCaptureEndpointId
                             if (-not [string]::IsNullOrEmpty($hsCapId) -and $currentIds -notcontains $hsCapId) {
                                 [HyperXStatus]::SetEndpointMute($hsCapId, [bool]$desiredWindowsMute)
@@ -1129,32 +696,39 @@ try {
                 }
             }
 
-            # 4. Evaluate Low Battery Check result from PollDongle
-            if ($doBatCheck) {
+            $outMsgs = @()
+            if ($showNotifications -and $msgs.Count -gt 0) {
+                $outMsgs += $msgs
+            }
+
+            if ($needBattery -and $doBatCheck) {
                 if ($batLevel -lt 0) {
                     $nextBatteryCheckTime = (Get-Date).AddSeconds(60)
                 } else {
+                    $script:knownBatteryPct = $batLevel
                     $nextBatteryCheckTime = (Get-Date).AddSeconds($batteryCheckIntervalSec)
-                    if ($batLevel -le $lowBatteryThreshold) {
-                        if (((Get-Date) - $lastLowBatAlertTime).TotalMinutes -ge 15) {
-                            $msgs += "Low battery: $batLevel%"
-                            $lastLowBatAlertTime = Get-Date
+                    if ($lowBatteryWarning) {
+                        if ($batLevel -le $lowBatteryThreshold) {
+                            if (((Get-Date) - $lastLowBatAlertTime).TotalMinutes -ge 15) {
+                                $outMsgs += "Low battery: $batLevel%"
+                                $lastLowBatAlertTime = Get-Date
+                            }
+                        } else {
+                            $lastLowBatAlertTime = [DateTime]::MinValue
                         }
-                    } else {
-                        $lastLowBatAlertTime = [DateTime]::MinValue
                     }
                 }
             }
 
-            if ($msgs.Count -gt 0) {
-                Show-Popup "HeadsetBridge" ($msgs -join "`n")
+            if ($outMsgs.Count -gt 0) {
+                Show-Popup "HeadsetBridge" ($outMsgs -join "`n")
             }
 
-            # 5. Update independent real-time Windows mic indicator dot & pump animation frames
-            if ($showMicIndicator -and $null -ne $indicator) {
+            if ((Test-ShouldShowIndicator) -and $null -ne $indicator) {
                 $indicator.SetMuteVisual([HyperXStatus]::GetActualMicMuteState())
-                [System.Windows.Forms.Application]::DoEvents()
-            } elseif ($null -ne $notify) {
+            }
+            Update-TrayIcons
+            if ($script:winFormsLoaded) {
                 [System.Windows.Forms.Application]::DoEvents()
             }
         } catch {
@@ -1162,11 +736,16 @@ try {
             $nextDongleSearchTime = (Get-Date).AddMilliseconds(2000)
         }
 
-        if ($showMicIndicator -and $null -ne $indicator -and $indicator.IsAnimating) {
+        $isAnimating = ((Test-ShouldShowIndicator) -and $null -ne $indicator -and $indicator.IsAnimating)
+        $isMenuOpen  = (Test-AnyTrayMenuOpen)
+
+        if ($isAnimating -or $isMenuOpen) {
             $waitUntil = (Get-Date).AddMilliseconds(650)
             while ((Get-Date) -lt $waitUntil) {
                 [System.Windows.Forms.Application]::DoEvents()
-                if (-not $indicator.IsAnimating) {
+                $stillAnim = ((Test-ShouldShowIndicator) -and $null -ne $indicator -and $indicator.IsAnimating)
+                $stillMenu = (Test-AnyTrayMenuOpen)
+                if (-not $stillAnim -and -not $stillMenu) {
                     $remMs = [int]($waitUntil - (Get-Date)).TotalMilliseconds
                     if ($remMs -gt 0) { Start-Sleep -Milliseconds $remMs }
                     break
@@ -1179,6 +758,8 @@ try {
     }
 } finally {
     if ($null -ne $notify) { $notify.Visible = $false; $notify.Dispose() }
+    Dispose-TrayIcon $script:micTray
+    Dispose-TrayIcon $script:batTray
     if ($null -ne $indicator -and -not $indicator.IsDisposed) { $indicator.Close(); $indicator.Dispose() }
     [HyperXStatus]::Cleanup()
     if ($null -ne $appMutex) {
