@@ -318,11 +318,9 @@ public static class TrayIconFactory {
                 g.Clear(Color.Transparent);
                 g.SmoothingMode = SmoothingMode.None;
 
-                // Battery terminal cap (top)
                 using (SolidBrush whiteBrush = new SolidBrush(Color.White)) {
                     g.FillRectangle(whiteBrush, 12, 2, 8, 3);
                 }
-                // Outer white frame
                 using (Pen whitePen = new Pen(Color.White, 2f)) {
                     g.DrawRectangle(whitePen, 8, 5, 16, 24);
                 }
@@ -378,6 +376,13 @@ public class HyperXStatus {
 
     [DllImport("kernel32.dll", SetLastError = true)]
     public static extern bool CloseHandle(IntPtr hObject);
+
+    public static bool CanOpenHidPath(string path) {
+        if (string.IsNullOrEmpty(path)) return false;
+        using (SafeFileHandle h = CreateFile(path, 0xC0000000, 3, IntPtr.Zero, 3, 0x40000000, IntPtr.Zero)) {
+            return !h.IsInvalid;
+        }
+    }
 
     static bool SendQuery(SafeFileHandle h, byte op, byte[] inBuf) {
         byte[] outBuf = new byte[64];
@@ -545,11 +550,11 @@ public class HyperXStatus {
         cachedEnumerator = null;
     }
 
-    static string GetEndpointByRole(IMMDeviceEnumerator enumerator, int role, out int hr) {
+    static string GetEndpointByRole(IMMDeviceEnumerator enumerator, int dataFlow, int role, out int hr) {
         IMMDevice device = null;
         hr = 0;
         try {
-            hr = enumerator.GetDefaultAudioEndpoint(1, role, out device);
+            hr = enumerator.GetDefaultAudioEndpoint(dataFlow, role, out device);
             if (hr == 0 && device != null) {
                 string id;
                 hr = device.GetId(out id);
@@ -558,6 +563,21 @@ public class HyperXStatus {
         } catch { hr = -1; }
         finally {
             SafeRelease(device);
+        }
+        return "";
+    }
+
+    public static string GetDefaultRenderEndpointId() {
+        for (int pass = 0; pass < 2; pass++) {
+            try {
+                IMMDeviceEnumerator enumerator = GetEnumerator(pass == 1);
+                int hr;
+                string id = GetEndpointByRole(enumerator, 0, 0, out hr);
+                if ((hr == unchecked((int)0x800706BA) || hr == unchecked((int)0x80010108)) && pass == 0) continue;
+                return id;
+            } catch {
+                GetEnumerator(true);
+            }
         }
         return "";
     }
@@ -600,8 +620,8 @@ public class HyperXStatus {
             try {
                 IMMDeviceEnumerator enumerator = GetEnumerator(pass == 1);
                 int hr1, hr2;
-                string consoleId = GetEndpointByRole(enumerator, 0, out hr1);
-                string commId = GetEndpointByRole(enumerator, 2, out hr2);
+                string consoleId = GetEndpointByRole(enumerator, 1, 0, out hr1);
+                string commId = GetEndpointByRole(enumerator, 1, 2, out hr2);
                 if ((hr1 == unchecked((int)0x800706BA) || hr1 == unchecked((int)0x80010108)) && pass == 0) continue;
 
                 bool hasConsole = !string.IsNullOrEmpty(consoleId);

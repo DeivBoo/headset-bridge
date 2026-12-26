@@ -1,4 +1,4 @@
-# ==============================================================================
+﻿# ==============================================================================
 # SINGLE INSTANCE GUARD
 # ==============================================================================
 $appMutex = New-Object System.Threading.Mutex($false, "Local\HeadsetBridge_SingleInstance_Mutex")
@@ -199,15 +199,41 @@ function Show-Popup([string]$title, [string]$text) {
     }
 }
 
-function Set-DefaultAudioDevice([string]$deviceId) {
-    if ([string]::IsNullOrWhiteSpace($deviceId)) { return }
+function Invoke-SvvSetDefault([string]$targetId) {
+    if ([string]::IsNullOrWhiteSpace($targetId)) { return }
     try {
-        $p = Start-Process -FilePath $svvPath -ArgumentList "/SetDefault `"$deviceId`" all" -NoNewWindow -PassThru
+        $p = Start-Process -FilePath $svvPath -ArgumentList "/SetDefault `"$targetId`" all" -NoNewWindow -PassThru
         if ($null -ne $p) {
             [void]$p.WaitForExit(500)
             $p.Dispose()
         }
     } catch {}
+}
+
+function Set-DefaultAudioDevice([string]$deviceId) {
+    if ([string]::IsNullOrWhiteSpace($deviceId)) { return }
+    Invoke-SvvSetDefault $deviceId
+
+    $parts = $deviceId -split "\\"
+    if ($parts.Count -ge 3) {
+        $rawAdapter = $parts[0]
+        $baseAdapter = $rawAdapter -replace '^\d+-\s*', ''
+        if ($baseAdapter -like "*HyperX Cloud III S*" -or $rawAdapter -ne $baseAdapter) {
+            $dir = $parts[$parts.Count - 1]
+            $isRender = ($dir -ieq "Render")
+            $beforeId = if ($isRender) { [HyperXStatus]::GetDefaultRenderEndpointId() } else { (@([HyperXStatus]::GetDefaultCaptureDeviceIds()) | Select-Object -First 1) }
+
+            for ($i = 2; $i -le 16; $i++) {
+                $altId = "$i- $baseAdapter\$($parts[1])\$($parts[2])"
+                if ($altId -ieq $deviceId) { continue }
+                Invoke-SvvSetDefault $altId
+                $afterId = if ($isRender) { [HyperXStatus]::GetDefaultRenderEndpointId() } else { (@([HyperXStatus]::GetDefaultCaptureDeviceIds()) | Select-Object -First 1) }
+                if (-not [string]::IsNullOrEmpty($afterId) -and $afterId -ne $beforeId) {
+                    break
+                }
+            }
+        }
+    }
 }
 
 $script:adapterNameCache = @{}
@@ -272,7 +298,7 @@ function Get-ActiveMicHardwareTitle([string[]]$endpointIds) {
 function Get-HeadsetCaptureEndpointId {
     if ([string]::IsNullOrWhiteSpace($headsetMicId)) { return "" }
     $ids = @([HyperXStatus]::GetActiveCaptureDeviceIds())
-    $headsetPrefix = ($headsetMicId -split "\\")[0]
+    $headsetPrefix = (($headsetMicId -split "\\")[0]) -replace '^\d+-\s*', ''
     foreach ($id in $ids) {
         if ($id -ieq $headsetMicId) { return $id }
         $adapter = Get-CaptureDeviceAdapterName $id
@@ -496,14 +522,18 @@ try {
             }
 
             if (-not $donglePath -and $now -ge $nextDongleSearchTime) {
-                $dev = Get-PnpDevice -Class HIDClass -Status OK -ErrorAction SilentlyContinue |
-                       Where-Object { $_.InstanceId -like "HID\VID_03F0&PID_06BE*COL05*" } |
-                       Select-Object -First 1
-                if ($dev) {
-                    $donglePath = "\\?\" + ($dev.InstanceId -replace "\\", "#") + "#{4d1e55b2-f16f-11cf-88cb-001111000030}"
-                    $dongleEverFound = $true
-                } else {
-                    $nextDongleSearchTime = $now.AddMilliseconds(2000)
+                $devs = @(Get-PnpDevice -Class HIDClass -Status OK -ErrorAction SilentlyContinue |
+                          Where-Object { $_.InstanceId -like "HID\VID_03F0&PID_06BE*COL05*" })
+                foreach ($d in $devs) {
+                    $candPath = "\\?\" + ($d.InstanceId -replace "\\", "#") + "#{4d1e55b2-f16f-11cf-88cb-001111000030}"
+                    if ([HyperXStatus]::CanOpenHidPath($candPath)) {
+                        $donglePath = $candPath
+                        $dongleEverFound = $true
+                        break
+                    }
+                }
+                if (-not $donglePath) {
+                    $nextDongleSearchTime = $now.AddMilliseconds(1500)
                 }
             }
 
@@ -531,12 +561,12 @@ try {
                     $pendingHsResync = $false
                 }
             } elseif ($state -eq -3 -or $state -eq -1) {
-                if ($state -eq -3) {
-                    $donglePath = $null
-                    $nextDongleSearchTime = $now.AddMilliseconds(1500)
-                }
                 $cleanOffStreak = 0
                 $usbLostStreak++
+                if ($state -eq -3 -or $usbLostStreak -ge 3) {
+                    $donglePath = $null
+                    $nextDongleSearchTime = $now.AddMilliseconds(500)
+                }
                 $neededUsbStreak = if ($null -eq $lastConnected) { if ($dongleEverFound) { 2 } else { 4 } } else { 8 }
                 if ($usbLostStreak -ge $neededUsbStreak) {
                     $targetConnected = $false
