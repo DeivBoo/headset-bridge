@@ -38,6 +38,8 @@ https://github.com/user-attachments/assets/cc8c27ef-3996-469f-8af3-4f73887f4490
 
 ### Prerequisites & Installation
 
+> **Download Tip:** The latest up-to-date code with recent fixes is always available directly in this repository (**Code → Download ZIP**). If you prefer a packaged major release archive, download it from the [Releases](https://github.com/DeivBoo/headset-bridge/releases) page.
+
 1. Download **SoundVolumeView** (`SoundVolumeView.exe`) from the official [NirSoft SoundVolumeView](https://www.nirsoft.net/utils/sound_volume_view.html) page and place it in the same folder as `HeadsetBridge.ps1` and `HeadsetBridge.cs`.
 2. Run **`SetupConfig.cmd`** to configure audio devices and preferences in an interactive menu (English by default, press `L` to switch to Russian; saves automatically to `config.json`).
 3. Run **`ManageTask.cmd`** and press `Enter` to register and start the background task in Windows Task Scheduler (no administrator privileges required).
@@ -111,6 +113,8 @@ https://github.com/user-attachments/assets/cc8c27ef-3996-469f-8af3-4f73887f4490
 * **Защита от отвалов связи:** скрипт различает штатное выключение гарнитуры кнопкой (`~1.3 с`) и кратковременные сбои/перезагрузку USB-донгла (`~5.5 с`), предотвращая случайное переключение звука на колонки ночью.
 
 ### Установка и запуск
+
+> **Где скачать:** самая свежая версия с последними исправлениями всегда находится прямо в этом репозитории (**Code → Download ZIP**). Если вам нужен архив последнего крупного стабильного релиза, его можно скачать в разделе [Releases](https://github.com/DeivBoo/headset-bridge/releases).
 
 1. Скачайте утилиту **SoundVolumeView** (`SoundVolumeView.exe`) с официального сайта [NirSoft SoundVolumeView](https://www.nirsoft.net/utils/sound_volume_view.html) и поместите её в одну папку с `HeadsetBridge.ps1` и `HeadsetBridge.cs`.
 2. Запустите **`SetupConfig.cmd`**, чтобы настроить аудиоустройства и любые параметры через интерактивное меню (по умолчанию на английском, клавиша `L` переключает на русский; сохраняется в `config.json` автоматически).
